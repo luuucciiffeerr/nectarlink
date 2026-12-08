@@ -15,6 +15,7 @@ NectarLink for Windows and Linux includes an opt-in, loopback-only HTTP/JSON API
 | --- | --- | --- |
 | 1 | 0.1.0 | Devices, send, clipboard, notify, ring, Play on phone, camera, timeline. Notifications and messages from 0.1.6. |
 | 2 | 0.1.7 | A phone's switches and sessions, typing on it, its Messages, Calls, Photos and Apps and this PC's Deck a page at a time, and the actions on them. Stopping a ring. |
+| 3 | unreleased | Chat notes: `POST /v1/chat`. |
 
 Level 2 was worked out with @vladikchi for the Noctalia plugin (Discussion #511).
 
@@ -129,6 +130,39 @@ Sends files, a URL, or text to a paired phone (defaults to the first online or p
 ```
 
 `409` with `no_device` when `device` names no paired phone; nothing is sent then.
+
+A `text` in this call reaches the phone's **clipboard**, not its chat (see `POST /v1/chat`).
+
+---
+
+### `POST /v1/chat` (level 3)
+
+Sends a note in the chat between this PC and a paired phone, beside the files, links and
+clips they already share. The note appears as a message bubble on the phone and comes back
+through [`GET /v1/timeline`](#get-v1timeline) as an entry of kind `message`, its text in
+`detail` and `chat:<id>` in `target`. Notes travel over the paired devices' encrypted
+connection and stay on the two devices; no server keeps them.
+
+```json
+{
+  "device": "Pixel 9 Pro",
+  "text": "Leaving in five minutes"
+}
+```
+
+**Response (`200 OK`)** - the note is on both devices:
+
+```json
+{ "ok": true, "id": "6f1c0f0d5f8f4b1c9d6f3a2b7c8e9d10" }
+```
+
+- `text` must not be blank and is at most **8,192 characters**; otherwise `400` with
+  `invalid_text`.
+- `409` with `no_device` when `device` names no paired phone.
+- `409` with `device_offline` when the phone isn't connected: nothing is queued, so send
+  it again when it is back.
+- `409` with `unsupported` when the phone is too old to offer `chat.messages`.
+- `502` with `chat_failed` when the phone didn't keep the note.
 
 ---
 

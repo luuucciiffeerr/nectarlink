@@ -54,9 +54,9 @@ use crate::settings::{DEFAULT_LOCAL_API_PORT, Settings};
 pub const DEFAULT_PORT: u16 = DEFAULT_LOCAL_API_PORT;
 
 /// What this API offers, in `GET /v1/devices` (`api`): 2 added sessions,
-/// switches, typing and pages (docs/api.md). Routes and fields only ever get
-/// added within `/v1`.
-pub const API_LEVEL: u32 = 2;
+/// switches, typing and pages (docs/api.md); 3 added chat notes. Routes and
+/// fields only ever get added within `/v1`.
+pub const API_LEVEL: u32 = 3;
 
 /// File name inside `<data_dir>` storing the active port and 256-bit bearer token.
 pub const TOKEN_FILE_NAME: &str = "api-token.json";
@@ -586,6 +586,7 @@ async fn route_request(req: HttpRequest) -> Reply {
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/v1/devices") => handle_get_devices(),
         ("POST", "/v1/send") => handle_post_send(&req.body).await,
+        ("POST", "/v1/chat") => handle_post_chat(&req.body).await,
         ("GET", "/v1/clipboard") => handle_get_clipboard(),
         ("POST", "/v1/clipboard") => handle_post_clipboard(&req.body).await,
         ("POST", "/v1/notify") => handle_post_notify(&req.body).await,
@@ -716,6 +717,55 @@ async fn handle_post_send(body: &[u8]) -> (u16, &'static str, Value) {
     }
 
     (200, "OK", json!({ "ok": true }))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ChatPayload {
+    #[serde(default)]
+    device: Option<String>,
+    /// The note itself. Blank or longer than the protocol allows is refused here,
+    /// before a phone is asked.
+    #[serde(default)]
+    text: String,
+}
+
+/// The note limit in docs/protocol/chat.md, in Unicode scalar values.
+const MAX_CHAT_CHARS: usize = 8192;
+
+/// A note in the chat with the phone (#698): `/v1/send` with plain text only
+/// reaches the clipboard, while this lands as a message bubble on the phone and
+/// comes back through `GET /v1/timeline` as kind `message`.
+///
+/// The answer waits for the phone to keep the note, so a note is on both devices
+/// or neither; a phone that is offline, or too old to offer `chat.messages`, is
+/// reported instead of accepting the note into the void.
+async fn handle_post_chat(body: &[u8]) -> Reply {
+    let payload: ChatPayload = if body.is_empty() {
+        ChatPayload::default()
+    } else {
+        match serde_json::from_slice(body) {
+            Ok(p) => p,
+            Err(_) => return (400, "Bad Request", json!({ "ok": false, "error": "invalid_json" })),
+        }
+    };
+    if payload.text.trim().is_empty() || payload.text.chars().count() > MAX_CHAT_CHARS {
+        return (400, "Bad Request", json!({ "ok": false, "error": "invalid_text" }));
+    }
+
+    let (Ok(Some(device)), Some(node)) = (target_device(payload.device.as_deref()), try_node()) else {
+        return no_device();
+    };
+    match node.send_chat(device, payload.text).await {
+        Ok(id) => (200, "OK", json!({ "ok": true, "id": id })),
+        // The phone is too old to take notes: say so rather than lose it.
+        Err(nectarlink_core::Error::Unsupported) => {
+            (409, "Conflict", json!({ "ok": false, "error": "unsupported" }))
+        }
+        Err(nectarlink_core::Error::Offline) => {
+            (409, "Conflict", json!({ "ok": false, "error": "device_offline" }))
+        }
+        Err(_) => (502, "Bad Gateway", json!({ "ok": false, "error": "chat_failed" })),
+    }
 }
 
 fn handle_get_clipboard() -> (u16, &'static str, Value) {
@@ -1293,6 +1343,21 @@ mod tests {
         assert_eq!(code, 400);
         assert_eq!(body["error"], "invalid_mode");
 
+        // A chat note is checked before a phone is asked: blank and oversized
+        // notes never leave the PC, and a note with no phone to take it says so.
+        for payload in [r#"{"text":""}"#, r#"{"text":"   "}"#] {
+            let (code, body) = raw_http_call(addr, &post("/v1/chat", payload)).await;
+            assert_eq!(code, 400, "{payload}");
+            assert_eq!(body["error"], "invalid_text", "{payload}");
+        }
+        let oversized = format!(r#"{{"text":"{}"}}"#, "a".repeat(8193));
+        let (code, body) = raw_http_call(addr, &post("/v1/chat", &oversized)).await;
+        assert_eq!(code, 400);
+        assert_eq!(body["error"], "invalid_text");
+        let (code, body) = raw_http_call(addr, &post("/v1/chat", r#"{"text":"hello"}"#)).await;
+        assert_eq!(code, 409);
+        assert_eq!(body["error"], "no_device");
+
         // A phone that isn't paired is never swapped for another, and the
         // PC's clipboard stays as it was.
         for (path, payload) in [
@@ -1300,6 +1365,7 @@ mod tests {
             ("/v1/camera", r#"{"device":"not-a-phone"}"#),
             ("/v1/notify", r#"{"device":"not-a-phone","title":"Test"}"#),
             ("/v1/send", r#"{"device":"not-a-phone","url":"https://nectarlink.dev"}"#),
+            ("/v1/chat", r#"{"device":"not-a-phone","text":"hello"}"#),
             ("/v1/clipboard", r#"{"device":"not-a-phone","text":"changed"}"#),
         ] {
             let (code, body) = raw_http_call(addr, &post(path, payload)).await;
@@ -1316,6 +1382,7 @@ mod tests {
             ("/v1/phone-toggle", "{", "invalid_json"),
             ("/v1/page", "{", "invalid_json"),
             ("/v1/page-action", "{", "invalid_json"),
+            ("/v1/chat", "{", "invalid_json"),
         ] {
             let (code, body) = raw_http_call(addr, &post(path, payload)).await;
             assert_eq!(code, 400, "{path}");
