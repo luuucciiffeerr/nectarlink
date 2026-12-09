@@ -10,6 +10,23 @@ Notifications, messages, calls, clipboard, files, photos, screen mirroring and
 phone apps in windows, between Android and Windows 10 (2004+), Windows 11, Linux or a Mac (preview). Free and open source.
 Local-first, end-to-end encrypted, no account and no cloud.
 
+</div>
+
+> ### This repository is a fork
+>
+> **[thtbee/nectarlink](https://github.com/thtbee/nectarlink)** plus one route: **chat notes**
+> over the local API (`POST /v1/chat`, API level 3), so a desktop tool can put a real note in
+> the phone's chat instead of the clipboard. It lives in
+> `desktop/app/src/local_api.rs`, is documented in `docs/api.md`, and is covered by the
+> route tests there. It is rebased on upstream's current `main`, so nothing else differs.
+>
+> It exists for **[Amberpane](https://github.com/luuucciiffeerr/Amberpane)** - a second-screen
+> panel for your phone and PC - whose composer sends through this route and falls back to a
+> `.txt` without it. Everything that is not the chat route is upstream's work: report it
+> upstream, and the chat route here.
+
+<div align="center">
+
 Hi, I'm Bee, and yes, a bee built an app called NectarLink. I build cool stuff
 in the open on [𝕏 @thtbee_](https://x.com/thtbee_), so come see what's next.
 Feedback, bugs or ideas? DM me directly, or come hang out in the
