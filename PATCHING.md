@@ -37,6 +37,20 @@ Two things usually need a hand:
 * **`API_LEVEL`** - take the *next* number upstream is using rather than literally 3, and keep
   `docs/api.md` in step.
 
+## It has been tried against a newer upstream
+
+The patch was written against upstream ``main`` at ``ee11e3c9`` and applied again, with
+``git apply -3``, onto ``8a5c7c50`` - 65 commits later - cleanly, no conflicts. Two of the
+helpers it leans on had moved meanwhile:
+
+* ``target_device`` now returns ``Result<Option<DeviceId>, NoSuchDevice>`` rather than
+  ``Option<&Device>``, and
+* ``try_node`` yields an owned ``Node`` rather than an ``Arc<Node>``.
+
+The call site the patch adds - ``let (Ok(Some(device)), Some(node)) = (target_device(..), try_node())``
+- already matches both, which is why it still lands. Check that line first if a future rebase
+does not.
+
 Then the tests the patch brings:
 
 ```sh
