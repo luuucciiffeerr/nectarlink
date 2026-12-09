@@ -1,0 +1,171 @@
+diff --git a/desktop/app/src/local_api.rs b/desktop/app/src/local_api.rs
+index a4b3c2d4..4d3d819f 100644
+--- a/desktop/app/src/local_api.rs
++++ b/desktop/app/src/local_api.rs
+@@ -54,9 +54,9 @@ use crate::settings::{DEFAULT_LOCAL_API_PORT, Settings};
+ pub const DEFAULT_PORT: u16 = DEFAULT_LOCAL_API_PORT;
+ 
+ /// What this API offers, in `GET /v1/devices` (`api`): 2 added sessions,
+-/// switches, typing and pages (docs/api.md). Routes and fields only ever get
+-/// added within `/v1`.
+-pub const API_LEVEL: u32 = 2;
++/// switches, typing and pages (docs/api.md); 3 added chat notes. Routes and
++/// fields only ever get added within `/v1`.
++pub const API_LEVEL: u32 = 3;
+ 
+ /// File name inside `<data_dir>` storing the active port and 256-bit bearer token.
+ pub const TOKEN_FILE_NAME: &str = "api-token.json";
+@@ -586,6 +586,7 @@ async fn route_request(req: HttpRequest) -> Reply {
+     match (req.method.as_str(), req.path.as_str()) {
+         ("GET", "/v1/devices") => handle_get_devices(),
+         ("POST", "/v1/send") => handle_post_send(&req.body).await,
++        ("POST", "/v1/chat") => handle_post_chat(&req.body).await,
+         ("GET", "/v1/clipboard") => handle_get_clipboard(),
+         ("POST", "/v1/clipboard") => handle_post_clipboard(&req.body).await,
+         ("POST", "/v1/notify") => handle_post_notify(&req.body).await,
+@@ -718,6 +719,55 @@ async fn handle_post_send(body: &[u8]) -> (u16, &'static str, Value) {
+     (200, "OK", json!({ "ok": true }))
+ }
+ 
++#[derive(Debug, Default, Deserialize)]
++struct ChatPayload {
++    #[serde(default)]
++    device: Option<String>,
++    /// The note itself. Blank or longer than the protocol allows is refused here,
++    /// before a phone is asked.
++    #[serde(default)]
++    text: String,
++}
++
++/// The note limit in docs/protocol/chat.md, in Unicode scalar values.
++const MAX_CHAT_CHARS: usize = 8192;
++
++/// A note in the chat with the phone (#698): `/v1/send` with plain text only
++/// reaches the clipboard, while this lands as a message bubble on the phone and
++/// comes back through `GET /v1/timeline` as kind `message`.
++///
++/// The answer waits for the phone to keep the note, so a note is on both devices
++/// or neither; a phone that is offline, or too old to offer `chat.messages`, is
++/// reported instead of accepting the note into the void.
++async fn handle_post_chat(body: &[u8]) -> Reply {
++    let payload: ChatPayload = if body.is_empty() {
++        ChatPayload::default()
++    } else {
++        match serde_json::from_slice(body) {
++            Ok(p) => p,
++            Err(_) => return (400, "Bad Request", json!({ "ok": false, "error": "invalid_json" })),
++        }
++    };
++    if payload.text.trim().is_empty() || payload.text.chars().count() > MAX_CHAT_CHARS {
++        return (400, "Bad Request", json!({ "ok": false, "error": "invalid_text" }));
++    }
++
++    let (Ok(Some(device)), Some(node)) = (target_device(payload.device.as_deref()), try_node()) else {
++        return no_device();
++    };
++    match node.send_chat(device, payload.text).await {
++        Ok(id) => (200, "OK", json!({ "ok": true, "id": id })),
++        // The phone is too old to take notes: say so rather than lose it.
++        Err(nectarlink_core::Error::Unsupported) => {
++            (409, "Conflict", json!({ "ok": false, "error": "unsupported" }))
++        }
++        Err(nectarlink_core::Error::Offline) => {
++            (409, "Conflict", json!({ "ok": false, "error": "device_offline" }))
++        }
++        Err(_) => (502, "Bad Gateway", json!({ "ok": false, "error": "chat_failed" })),
++    }
++}
++
+ fn handle_get_clipboard() -> (u16, &'static str, Value) {
+     let text = read_pc_clipboard();
+     let history = try_node()
+@@ -1293,6 +1343,21 @@ mod tests {
+         assert_eq!(code, 400);
+         assert_eq!(body["error"], "invalid_mode");
+ 
++        // A chat note is checked before a phone is asked: blank and oversized
++        // notes never leave the PC, and a note with no phone to take it says so.
++        for payload in [r#"{"text":""}"#, r#"{"text":"   "}"#] {
++            let (code, body) = raw_http_call(addr, &post("/v1/chat", payload)).await;
++            assert_eq!(code, 400, "{payload}");
++            assert_eq!(body["error"], "invalid_text", "{payload}");
++        }
++        let oversized = format!(r#"{{"text":"{}"}}"#, "a".repeat(8193));
++        let (code, body) = raw_http_call(addr, &post("/v1/chat", &oversized)).await;
++        assert_eq!(code, 400);
++        assert_eq!(body["error"], "invalid_text");
++        let (code, body) = raw_http_call(addr, &post("/v1/chat", r#"{"text":"hello"}"#)).await;
++        assert_eq!(code, 409);
++        assert_eq!(body["error"], "no_device");
++
+         // A phone that isn't paired is never swapped for another, and the
+         // PC's clipboard stays as it was.
+         for (path, payload) in [
+@@ -1300,6 +1365,7 @@ mod tests {
+             ("/v1/camera", r#"{"device":"not-a-phone"}"#),
+             ("/v1/notify", r#"{"device":"not-a-phone","title":"Test"}"#),
+             ("/v1/send", r#"{"device":"not-a-phone","url":"https://nectarlink.dev"}"#),
++            ("/v1/chat", r#"{"device":"not-a-phone","text":"hello"}"#),
+             ("/v1/clipboard", r#"{"device":"not-a-phone","text":"changed"}"#),
+         ] {
+             let (code, body) = raw_http_call(addr, &post(path, payload)).await;
+@@ -1316,6 +1382,7 @@ mod tests {
+             ("/v1/phone-toggle", "{", "invalid_json"),
+             ("/v1/page", "{", "invalid_json"),
+             ("/v1/page-action", "{", "invalid_json"),
++            ("/v1/chat", "{", "invalid_json"),
+         ] {
+             let (code, body) = raw_http_call(addr, &post(path, payload)).await;
+             assert_eq!(code, 400, "{path}");
+diff --git a/docs/api.md b/docs/api.md
+index a0f1cb8d..803d1dd8 100644
+--- a/docs/api.md
++++ b/docs/api.md
+@@ -15,6 +15,7 @@ NectarLink for Windows and Linux includes an opt-in, loopback-only HTTP/JSON API
+ | --- | --- | --- |
+ | 1 | 0.1.0 | Devices, send, clipboard, notify, ring, Play on phone, camera, timeline. Notifications and messages from 0.1.6. |
+ | 2 | 0.1.7 | A phone's switches and sessions, typing on it, its Messages, Calls, Photos and Apps and this PC's Deck a page at a time, and the actions on them. Stopping a ring. |
++| 3 | unreleased | Chat notes: `POST /v1/chat`. |
+ 
+ Level 2 was worked out with @vladikchi for the Noctalia plugin (Discussion #511).
+ 
+@@ -130,6 +131,39 @@ Sends files, a URL, or text to a paired phone (defaults to the first online or p
+ 
+ `409` with `no_device` when `device` names no paired phone; nothing is sent then.
+ 
++A `text` in this call reaches the phone's **clipboard**, not its chat (see `POST /v1/chat`).
++
++---
++
++### `POST /v1/chat` (level 3)
++
++Sends a note in the chat between this PC and a paired phone, beside the files, links and
++clips they already share. The note appears as a message bubble on the phone and comes back
++through [`GET /v1/timeline`](#get-v1timeline) as an entry of kind `message`, its text in
++`detail` and `chat:<id>` in `target`. Notes travel over the paired devices' encrypted
++connection and stay on the two devices; no server keeps them.
++
++```json
++{
++  "device": "Pixel 9 Pro",
++  "text": "Leaving in five minutes"
++}
++```
++
++**Response (`200 OK`)** - the note is on both devices:
++
++```json
++{ "ok": true, "id": "6f1c0f0d5f8f4b1c9d6f3a2b7c8e9d10" }
++```
++
++- `text` must not be blank and is at most **8,192 characters**; otherwise `400` with
++  `invalid_text`.
++- `409` with `no_device` when `device` names no paired phone.
++- `409` with `device_offline` when the phone isn't connected: nothing is queued, so send
++  it again when it is back.
++- `409` with `unsupported` when the phone is too old to offer `chat.messages`.
++- `502` with `chat_failed` when the phone didn't keep the note.
++
+ ---
+ 
+ ### `GET /v1/clipboard`
